@@ -8,7 +8,12 @@ import session from "express-session";
 import crypto from "crypto";
 import axios from "axios";
 import { createShopifyOrder } from "./utils/createShopifyOrder.js";
-
+// import "./cron/runCron.js"
+// import { addDays } from "date-fns";
+import cronRoutes from "./routes/cron.js";
+import { sendWelcomeEmail } from "./utils/email.js";
+import { sendEmail } from "./utils/email.js";
+import { addDays, nextDay, differenceInHours  } from "date-fns"; // npm i date-fns
 
 dotenv.config();
 
@@ -29,13 +34,56 @@ app.use(
     saveUninitialized: false,
   })
 );
-
+app.use("/cron", cronRoutes);
 // ===== Razorpay Client =====
 const razorpay = new Razorpay({
   key_id: process.env.RAZORPAY_KEY,
   key_secret: process.env.RAZORPAY_SECRET,
 });
 
+// app.get("/api/delivery-fee-eligibility", async (req, res) => {
+//   try {
+//     const { email, period } = req.query;
+
+//     if (!email || !period) {
+//       return res.status(400).json({ error: "Email and period required" });
+//     }
+
+//     const customer = await prisma.customer.findUnique({
+//       where: { email },
+//       include: {
+//         subscriptions: {
+//           where: {
+//             status: { in: ["active", "stopped"] },
+//           },
+//         },
+//       },
+//     });
+
+//     if (!customer) {
+//       return res.json({
+//         freeDelivery: false,
+//         deliveryFee: 60 * Number(period),
+//         reason: "Customer not found",
+//       });
+//     }
+
+//     // ✅ CORE RULE: ANY subscription ≥ 5000
+//     const hasFreeDelivery = customer.subscriptions.some(
+//       (sub) => Number(sub.totalAmount) >= 5000
+//     );
+
+//     const deliveryFee = hasFreeDelivery ? 0 : 60 * Number(period);
+
+//     res.json({
+//       freeDelivery: hasFreeDelivery,
+//       deliveryFee,
+//     });
+//   } catch (err) {
+//     console.error("Delivery fee check failed:", err);
+//     res.status(500).json({ error: "Server error" });
+//   }
+// });
 
 // Admin routes
 
@@ -80,12 +128,57 @@ app.get("/admin/dashboard", isAdmin, async (req, res) => {
     orderBy: { createdAt: "desc" },
   });
 
+  const shopifyOrders = await prisma.shopifyOrder.findMany({
+    include: {
+      subscription: {
+        include: {
+          customer: true,
+        },
+      },
+    },
+    orderBy: { createdAt: "desc" },
+  });
+
   res.render("admin-dashboard", {
-    page: "customers", // default view
+    page: req.query.page || "customers",
     customers,
     subscriptions,
+    shopifyOrders,
   });
 });
+app.post("/admin/shopify-order/:id/status", isAdmin, async (req, res) => {
+  const { id } = req.params;
+  const { status } = req.body;
+
+  await prisma.shopifyOrder.update({
+    where: { id },
+    data: { status },
+  });
+
+  // ✅ redirect back to Shopify Orders tab
+  res.redirect("/admin/dashboard?page=shopify-orders");
+});
+app.get("/admin/subscription/:id/orders", isAdmin, async (req, res) => {
+  const orders = await prisma.shopifyOrder.findMany({
+    where: { subscriptionId: req.params.id },
+    include: {
+      subscription: true,
+    },
+    orderBy: { shippingDate: "asc" },
+  });
+
+  res.json(
+    orders.map(o => ({
+      id: o.id,
+      shopifyOrderId: o.shopifyOrderId,
+      shippingDate: o.shippingDate,
+      status: o.status,
+      createdAt: o.createdAt,
+      product: o.subscription.product,
+    }))
+  );
+});
+
 
 app.get("/admin/subscriptions", isAdmin, async (req, res) => {
   const subscriptions = await prisma.subscription.findMany({
@@ -117,24 +210,43 @@ app.post("/admin/subscription/:id/action", async (req, res) => {
   const { id } = req.params;
   const { action } = req.body;
 
-  let status;
+  let data = {};
 
-  if (action === "stop") status = "stopped";
-  if (action === "resume") status = "active";
-  if (action === "cancel") status = "cancelled";
+  if (action === "stop") {
+    data = {
+      status: "stopped",
+      pausedAt: new Date(),
+    };
+  }
 
-  if (!status) return res.redirect("/admin/subscriptions");
+  if (action === "resume") {
+    data = {
+      status: "active",
+      pausedAt: null,
+    };
+  }
+
+  if (action === "cancel") {
+    data = {
+      status: "cancelled",
+      cancelledAt: new Date(),
+      pausedAt: null,
+      nextShippingDate: null, // 🔥 THIS IS THE KEY FIX
+    };
+  }
+
+  if (!Object.keys(data).length) {
+    return res.redirect("/admin/subscriptions");
+  }
 
   await prisma.subscription.update({
     where: { id },
-    data: {
-      status,
-      cancelledAt: status === "cancelled" ? new Date() : null,
-    },
+    data,
   });
 
   res.redirect("/admin/subscriptions");
 });
+
 
 // Customer routes 
 
@@ -163,49 +275,244 @@ function customerAuth(req, res, next) {
   }
   next();
 }
-app.get("/customer/dashboard", customerAuth, async (req, res) => {
-  const customer = await prisma.customer.findUnique({
-    where: { id: req.session.customerId },
-    include: {
-      subscriptions: {
-        orderBy: { createdAt: "desc" },
-        where: {
-          status: { in: ["active", "stopped"] }  // <-- only active or stopped
+app.get("/customer/dashboard", async (req, res) => {
+  try {
+    // Get email from query string (iframe)
+    const { email } = req.query;
+
+    if (!email) {
+      return res.status(400).send("Email required");
+    }
+
+    // Fetch customer from DB with only active subscriptions
+    const customer = await prisma.customer.findUnique({
+  where: { email },
+  include: {
+    subscriptions: {
+      orderBy: { createdAt: "desc" },
+      where: { status: { in: ["active", "stopped"] } }, // include stopped too
+    },
+  },
+});
+
+
+    if (!customer) {
+      return res.send("No customer found for this email");
+    }
+
+    // Ensure subscriptions array exists
+    customer.subscriptions = customer.subscriptions || [];
+
+    res.render("customer/dashboard", { customer });
+  } catch (err) {
+    console.error("Error fetching customer:", err);
+    res.status(500).send("Server error");
+  }
+});
+app.get("/customer/subscription/:id/orders", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    const orders = await prisma.shopifyOrder.findMany({
+      where: { subscriptionId: id },
+      orderBy: { shippingDate: "desc" },
+      include: {
+      subscription: {
+        select: {
+          product: true,
         },
       },
     },
-  });
+    });
 
-  res.render("customer/dashboard", { customer });
+    res.json({ orders });
+  } catch (err) {
+    console.error("Fetch Shopify orders error:", err);
+    res.status(500).json({ error: "Failed to fetch orders" });
+  }
 });
 
-app.post("/customer/subscription/:id/stop", customerAuth, async (req, res) => {
-  await prisma.subscription.update({
-    where: { id: req.params.id },
-    data: { status: "stopped" },
-  });
 
-  res.redirect("/customer/dashboard");
-});
-app.post("/customer/subscription/:id/resume", customerAuth, async (req, res) => {
-  await prisma.subscription.update({
-    where: { id: req.params.id },
-    data: { status: "active" },
-  });
 
-  res.redirect("/customer/dashboard");
-});
-app.post("/customer/subscription/:id/cancel", customerAuth, async (req, res) => {
-  await prisma.subscription.update({
-    where: { id: req.params.id },
-    data: {
-      status: "cancelled",
-      cancelledAt: new Date(),
-    },
-  });
+app.post("/customer/subscription/:id/stop", async (req, res) => {
+  try {
+    const { id } = req.params;
 
-  res.redirect("/customer/dashboard");
+    const sub = await prisma.subscription.findUnique({
+      where: { id },
+      include: { customer: true },
+    });
+
+    if (!sub) return res.status(404).send("Subscription not found");
+
+    // ✅ Already paused
+    if (sub.pausedAt) {
+      return res.redirect(
+        "/customer/dashboard?email=" + encodeURIComponent(req.query.email)
+      );
+    }
+
+    // ✅ Check nextShippingDate exists
+    if (!sub.nextShippingDate) {
+      return res.status(400).send("Subscription has no upcoming delivery");
+    }
+
+    const now = new Date();
+    const hoursToNext = differenceInHours(sub.nextShippingDate, now);
+
+    // ✅ Cannot pause within 24 hours of delivery
+    if (hoursToNext <= 24) {
+      return res
+        .status(400)
+        .send("Cannot pause subscription within 24 hours of next delivery");
+    }
+
+    // ✅ Pause subscription
+    const pausedAt = now > sub.nextShippingDate ? sub.nextShippingDate : now;
+
+    await prisma.subscription.update({
+      where: { id },
+      data: {
+        status: "stopped",
+        pausedAt,
+      },
+    });
+
+    // 🔔 Send stop email
+    try {
+      await sendEmail({
+        to: sub.customer.email,
+        subject: "Your Subscription is Paused",
+        html: `
+          <h2>Hi ${sub.customer.name},</h2>
+          <p>Your subscription for <strong>${sub.product}</strong> has been paused successfully.</p>
+          <p>You can resume it anytime from your dashboard.</p>
+          <p>— Team</p>
+        `,
+      });
+    } catch (err) {
+      console.error("Failed to send stop subscription email:", err);
+    }
+
+    res.redirect(
+      "/customer/dashboard?email=" + encodeURIComponent(req.query.email)
+    );
+  } catch (err) {
+    console.error("Stop subscription error:", err);
+    res.status(500).send("Failed to stop subscription");
+  }
 });
+
+// =========================
+// Resume Subscription
+// =========================
+app.post("/customer/subscription/:id/resume", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    const sub = await prisma.subscription.findUnique({
+      where: { id },
+      include: { customer: true },
+    });
+
+    if (!sub) return res.status(404).send("Subscription not found");
+
+    // ✅ Only resume if paused
+    if (!sub.pausedAt) {
+      return res.redirect(
+        "/customer/dashboard?email=" + encodeURIComponent(req.query.email)
+      );
+    }
+
+    const now = new Date();
+
+    // ✅ Calculate paused days safely
+    let pausedMs = now.getTime() - sub.pausedAt.getTime();
+    const pausedDays = Math.max(0, Math.ceil(pausedMs / (1000 * 60 * 60 * 24)));
+
+    // ✅ Extend end date
+    const newEndDate = addDays(sub.subscriptionEndDate, pausedDays);
+
+    // ✅ Shift nextShippingDate
+    let newNextShippingDate = addDays(sub.nextShippingDate, pausedDays);
+
+    // ✅ Align with delivery days
+    const deliveryDays = sub.deliveryDays?.split(",") || [];
+    const dayMap = { Sun:0, Mon:1, Tue:2, Wed:3, Thu:4, Fri:5, Sat:6 };
+
+    if (deliveryDays.length === 0) {
+      return res.status(400).send("Subscription has no delivery days set");
+    }
+
+    for (let i = 0; i < 14; i++) {
+      if (deliveryDays.some(d => dayMap[d] === newNextShippingDate.getDay())) break;
+      newNextShippingDate = addDays(newNextShippingDate, 1);
+    }
+
+    // ✅ Ensure nextShippingDate >= today
+    if (newNextShippingDate < now) newNextShippingDate = now;
+
+    // ✅ Update subscription
+    await prisma.subscription.update({
+      where: { id },
+      data: {
+        status: "active",
+        pausedAt: null,
+        nextShippingDate: newNextShippingDate,
+        subscriptionEndDate: newEndDate,
+      },
+    });
+
+    // 🔔 Send resume email
+    try {
+      await sendEmail({
+        to: sub.customer.email,
+        subject: "Your Subscription is Resumed",
+        html: `
+          <h2>Hi ${sub.customer.name},</h2>
+          <p>Your subscription for <strong>${sub.product}</strong> is now active again.</p>
+          <p>Next delivery: ${newNextShippingDate.toDateString()}</p>
+          <p>— Team</p>
+        `,
+      });
+    } catch (err) {
+      console.error("Failed to send resume subscription email:", err);
+    }
+
+    console.log("▶️ Subscription resumed:", {
+      pausedDays,
+      newNextShippingDate,
+      newEndDate,
+    });
+
+    res.redirect(
+      "/customer/dashboard?email=" + encodeURIComponent(req.query.email)
+    );
+  } catch (err) {
+    console.error("Resume subscription error:", err);
+    res.status(500).send("Failed to resume subscription");
+  }
+});
+
+
+
+app.post("/customer/subscription/:id/cancel", async (req, res) => {
+  try {
+    const { id } = req.params;
+    await prisma.subscription.update({
+      where: { id },
+      data: {
+        status: "cancelled",
+        cancelledAt: new Date(),
+      },
+    });
+    res.redirect("/customer/dashboard?email=" + encodeURIComponent(req.query.email));
+  } catch (err) {
+    console.error("Cancel subscription error:", err);
+    res.status(500).send("Failed to cancel subscription");
+  }
+});
+
 app.get("/customer/logout", (req, res) => {
   if (req.session.customerId) {
     delete req.session.customerId; // remove only customerId
@@ -257,6 +564,8 @@ return res.json({ exists: false });
 });
 
 // ===== Create Subscription (Normal Razorpay Payment) =====
+
+
 app.post("/create-subscription", async (req, res) => {
   try {
     const {
@@ -264,197 +573,163 @@ app.post("/create-subscription", async (req, res) => {
       email,
       contact,
       product,
-      variantId,
-      frequency,   // 1,2,3 from frontend
+      variantId, // (kept, not used here)
+      frequency,
       quantity,
       period,
-      deliveryDays,
+      deliveryDays, // ["Mon","Thu"]
       totalAmount,
-      deliveryFee,
-      address 
+      address
     } = req.body;
 
-    // ===== 1️⃣ Get or create customer =====
+    // ===============================
+    // 1️⃣ Get or create customer
+    // ===============================
     let dbCustomer = await prisma.customer.findUnique({ where: { email } });
     const rzCustomer = await getOrCreateRazorpayCustomer(name, email, contact);
 
     if (!dbCustomer) {
-      const randomPassword = crypto.randomBytes(4).toString("hex"); // 8-character random password
+      const randomPassword = crypto.randomBytes(4).toString("hex");
 
-  dbCustomer = await prisma.customer.create({
-    data: {
-      name,
-      email,
-      contact: contact || null,
-      razorpayId: rzCustomer.id,
-      password: randomPassword, // store plain password
-    },
-  });
-    } else if (!dbCustomer.razorpayId) {
+      dbCustomer = await prisma.customer.create({
+        data: {
+          name,
+          email,
+          contact: contact || null,
+          razorpayId: rzCustomer.id,
+          password: randomPassword,
+          address: address || null, // ✅ store default address
+        },
+      });
+    } else {
       dbCustomer = await prisma.customer.update({
         where: { email },
-        data: { razorpayId: rzCustomer.id, name, contact: contact || null },
+        data: {
+          razorpayId: dbCustomer.razorpayId || rzCustomer.id,
+          name,
+          contact: contact || null,
+          address: address || dbCustomer.address, // ✅ update last-used address
+        },
       });
     }
+// ===============================
+// 🔍 Check delivery fee eligibility
+// ===============================
+let finalDeliveryFee = 0;
 
-    // ===== 2️⃣ Cancel previous subscriptions if exists =====
-    // const previousSubs = await prisma.subscription.findMany({
-    //   where: {
-    //     customerId: dbCustomer.id,
-    //     product,
-    //     status: { not: "cancelled" },
-    //   },
-    // });
-
-    // for (let sub of previousSubs) {
-    //   await prisma.subscription.update({
-    //     where: { id: sub.id },
-    //     data: { status: "cancelled", cancelledAt: new Date() },
-    //   });
-    // }
-// Cancel previous subscriptions efficiently
-// await prisma.subscription.updateMany({
-//   where: {
-//     customerId: dbCustomer.id,
-//     product,
-//     status: { not: "cancelled" },
-//   },
-//   data: {
-//     status: "cancelled",
-//     cancelledAt: new Date(),
-//   },
-// });
-
-    // ===== 3️⃣ Create Razorpay Order =====
-    const order = await razorpay.orders.create({
-      amount: Math.round(totalAmount * 100), // in paise
-      currency: "INR",
-      receipt: `rcpt_${Date.now()}`,
-      notes: {
-        product,
-        frequency: frequency.toString(),
-        quantity: quantity.toString(),
-        period: period.toString(),
-        deliveryDays: deliveryDays?.join(",") || "",
-        totalAmount: totalAmount.toString(),
-        deliveryFee: deliveryFee.toString(),
-      },
-    });
-
-
-
-    // ===== 5️⃣ Store subscription in DB =====
-    const sub = await prisma.subscription.create({
-      data: {
-        razorpayOrderId: order.id,
-        product,
-        frequency: frequency.toString(),
-        quantity,
-        period,
-        deliveryDays: deliveryDays?.join(",") || null,
-        totalAmount,
-        deliveryFee,
-        status: "pending",
-        customerId: dbCustomer.id,
-        isOneTimePurchase: false,
-      },
-    });
-
-
-
-     // ===== 5️⃣ Create Shopify order (sample address) =====
-    try {
-      const shopifyOrderData = {
-  order: {
-    line_items: [
-      {
-        variant_id: variantId,
-        quantity,
-      },
-    ],
-
-    customer: {
-      first_name: name.split(" ")[0] || "Test",
-      last_name: name.split(" ")[1] || "Customer",
-      email
-    },
-
-    financial_status: "paid",
-    fulfillment_status: "unfulfilled",
-
-    // ✅ Simple note (visible in order page)
-    note: `Subscription Details:
-Product: ${product}
-Frequency: ${frequency}
-Quantity: ${quantity}
-Period: ${period}
-Delivery Days: ${deliveryDays?.join(", ") || "N/A"}
-Total Amount: ${totalAmount}
-Delivery Fee: ${deliveryFee}`,
-
-    // ✅ Structured notes (Best practice for apps)
-    note_attributes: [
-      { name: "Product", value: product },
-      { name: "Frequency", value: frequency?.toString() },
-      { name: "Quantity", value: quantity?.toString() },
-      { name: "Period", value: period?.toString() },
-      { name: "Delivery Days", value: deliveryDays?.join(",") || "" },
-      { name: "Total Amount", value: totalAmount?.toString() },
-      { name: "Delivery Fee", value: deliveryFee?.toString() },
-    ],
-
-    shipping_address: {
-      first_name:
-        address?.name?.split(" ")[0] ||
-        name.split(" ")[0] ||
-        "Customer",
-
-      last_name: address?.name?.split(" ")[1] || "",
-
-      phone: address?.phone || contact || "",
-
-      address1: address?.line1 || "",
-      address2: address?.line2 || "",
-      city: address?.city || "",
-      province: address?.state || "",
-      zip: address?.pincode || "",
-      country: "India",
-    },
-
-    billing_address: {
-      first_name:
-        address?.name?.split(" ")[0] ||
-        name.split(" ")[0] ||
-        "Customer",
-
-      last_name: address?.name?.split(" ")[1] || "",
-
-      phone: address?.phone || contact || "",
-
-      address1: address?.line1 || "",
-      address2: address?.line2 || "",
-      city: address?.city || "",
-      province: address?.state || "",
-      zip: address?.pincode || "",
-      country: "India",
-    },
+// fetch active + stopped subscriptions
+const previousSubs = await prisma.subscription.findMany({
+  where: {
+    customerId: dbCustomer.id,
+    status: { in: ["active", "stopped"] },
   },
-};
+  select: {
+    totalAmount: true,
+  },
+});
+
+// condition 1: any previous subscription above 5000
+const hasHighValueSub = previousSubs.some(
+  (sub) => sub.totalAmount > 5000
+);
+
+// condition 2: current subscription total above 5000
+const currentIsHighValue = totalAmount > 5000;
+
+// final rule
+if (!hasHighValueSub && !currentIsHighValue) {
+  finalDeliveryFee = 60 * period;
+}
 
 
+    // ===============================
+    // 2️⃣ Create Razorpay Order
+    // ===============================
+    const finalPayableAmount = totalAmount + finalDeliveryFee;
 
-      const shopifyRes = await createShopifyOrder(shopifyOrderData);
-console.log("Shopify order created:", shopifyRes.order.id);
-    } catch (shopifyErr) {
-      console.error("Shopify order creation failed:", shopifyErr.response?.data || shopifyErr);
+const order = await razorpay.orders.create({
+  amount: Math.round(finalPayableAmount * 100),
+  currency: "INR",
+  receipt: `rcpt_${Date.now()}`,
+  notes: {
+    product,
+    frequency: frequency.toString(),
+    quantity: quantity.toString(),
+    period: period.toString(),
+    deliveryDays: deliveryDays?.join(",") || "",
+    baseAmount: totalAmount.toString(),
+    deliveryFee: finalDeliveryFee.toString(),
+  },
+});
+
+
+    // ===============================
+    // 3️⃣ Calculate subscriptionEndDate
+    // ===============================
+    const now = new Date();
+    const subscriptionEndDate = addDays(now, period * 7);
+
+    // ===============================
+    // 4️⃣ Calculate first nextShippingDate
+    // ===============================
+    const dayMap = { Sun:0, Mon:1, Tue:2, Wed:3, Thu:4, Fri:5, Sat:6 };
+    let nextShippingDate = null;
+
+    for (let i = 1; i <= 7; i++) {
+      const candidate = addDays(now, i);
+      if (deliveryDays.some(d => dayMap[d] === candidate.getDay())) {
+        nextShippingDate = candidate;
+        break;
+      }
     }
 
-    res.json({ order, subscription: sub, customer: dbCustomer });
+    if (!nextShippingDate) {
+      return res.status(400).json({ error: "Invalid delivery days" });
+    }
+
+    // ===============================
+    // 5️⃣ Store subscription (NO Shopify order here ❌)
+    // ===============================
+   const sub = await prisma.subscription.create({
+  data: {
+    razorpayOrderId: order.id,
+    product,
+    variantId,
+    frequency: frequency.toString(),
+    quantity,
+    period,
+    deliveryDays: deliveryDays.join(","),
+    totalAmount,
+    deliveryFee: finalDeliveryFee, // ✅ correct fee
+    status: "pending",
+    customerId: dbCustomer.id,
+    isOneTimePurchase: false,
+    subscriptionEndDate,
+    nextShippingDate,
+    address: address || null,
+  },
+});
+
+// 6️⃣ Send Welcome Email
+try {
+  await sendWelcomeEmail(dbCustomer, sub);
+} catch (err) {
+  console.error("Failed to send welcome email:", err);
+}
+
+    res.json({
+      order,
+      subscription: sub,
+      customer: dbCustomer,
+    });
+
   } catch (err) {
     console.error("Subscription creation failed:", err);
     res.status(500).json({ error: "Subscription creation failed" });
   }
 });
+
+
 app.post("/verify-payment", async (req, res) => {
   try {
     const {
@@ -463,7 +738,9 @@ app.post("/verify-payment", async (req, res) => {
       razorpay_signature,
     } = req.body;
 
-    // 1️⃣ Verify signature
+    // ===============================
+    // 1️⃣ Verify Razorpay signature
+    // ===============================
     const body = razorpay_order_id + "|" + razorpay_payment_id;
 
     const expectedSignature = crypto
@@ -475,22 +752,29 @@ app.post("/verify-payment", async (req, res) => {
       return res.status(400).json({ error: "Invalid payment signature" });
     }
 
+    // ===============================
     // 2️⃣ Activate subscription
+    // ===============================
     const subscription = await prisma.subscription.update({
       where: { razorpayOrderId: razorpay_order_id },
       data: {
         status: "active",
         razorpayPaymentId: razorpay_payment_id,
-        paidAt: new Date(),        // ✅ CORRECT FIELD
+        paidAt: new Date(),
       },
     });
 
-    res.json({ success: true, subscription });
+    res.json({
+      success: true,
+      subscription,
+    });
+
   } catch (err) {
     console.error("Payment verification failed:", err);
     res.status(500).json({ error: "Payment verification failed" });
   }
 });
+
 
 
 // ===== Webhook (Optional) =====
